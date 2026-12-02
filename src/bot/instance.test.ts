@@ -473,6 +473,7 @@ function makePlayer() {
     pause: vi.fn(() => { if (state === "playing") state = "paused"; }),
     resume: vi.fn(() => { if (state === "paused") state = "playing"; }),
     seek: vi.fn(),
+    resetExternalPlaybackClock: vi.fn(() => true),
     isExternalActive: vi.fn(() => externalActive),
     getState: vi.fn(() => state),
   };
@@ -541,6 +542,27 @@ it.each(["netease", "spotify"])("keeps %s playback successful when saving histor
   expect(player.getState()).toBe("playing");
   expect(ctx.emit).toHaveBeenCalledWith("stateChange");
   expect(ctx.syncProfileToSong).toHaveBeenCalledTimes(1);
+});
+
+it("reports the committed playback and gives an actual repeat a new play ID", async () => {
+  const player = Object.assign(makePlayer(), {
+    getPlaybackClock: vi.fn(() => ({ state: "playing", positionMs: 1120 })),
+  });
+  const ctx = makeResolveCtx({ controller: makeController(), player, url: "https://example.com/track" });
+  const song = { ...spotifySong(), platform: "netease" };
+  const snapshot = () => BotInstance.prototype.getPlaybackSnapshot.call(ctx);
+  expect(snapshot()).toEqual({ state: "idle", positionMs: 0, track: null });
+
+  expect(await resolveAndPlay.call(ctx, song)).toBe(true);
+  const first = snapshot();
+  expect(first).toMatchObject({ state: "playing", positionMs: 1120, track: { song, durationMs: 200_000 } });
+  ctx.queue.current.mockReturnValue({ ...song, id: "next" });
+  expect(snapshot()).toEqual(first);
+
+  expect(await resolveAndPlay.call(ctx, song)).toBe(true);
+  expect(snapshot().track?.playId).not.toBe(first.track?.playId);
+  ctx.connected = false;
+  expect(snapshot()).toEqual({ state: "offline", positionMs: 0, track: null });
 });
 
 it("advances again when a track ends during a slow profile upload", async () => {
@@ -1107,6 +1129,26 @@ describe("BotInstance.seek — spotify routing (C4)", () => {
     seek.call(ctx, 30);
     expect(ctx.player.seek).toHaveBeenCalledWith(30);
     expect(ctx.spotifyController.seek).not.toHaveBeenCalled();
+  });
+
+  it("publishes only an applied Spotify seek for the same committed playback", async () => {
+    const ctx = makeSeekCtx("spotify");
+    ctx.connected = true;
+    ctx.currentStream = { playId: "first" };
+    ctx.emit = vi.fn();
+    ctx.player.resetExternalPlaybackClock = vi.fn(() => true);
+    ctx.spotifyController.seek.mockResolvedValueOnce(30_020).mockResolvedValueOnce(50_000);
+
+    seek.call(ctx, 30.02);
+    await Promise.resolve();
+    expect(ctx.player.resetExternalPlaybackClock).toHaveBeenCalledWith(30_020, true);
+    expect(ctx.emit).toHaveBeenCalledWith("playbackPositionChange");
+
+    seek.call(ctx, 50);
+    ctx.currentStream = { playId: "second" };
+    await Promise.resolve();
+    expect(ctx.player.resetExternalPlaybackClock).toHaveBeenCalledTimes(1);
+    expect(ctx.emit).toHaveBeenCalledTimes(1);
   });
 });
 

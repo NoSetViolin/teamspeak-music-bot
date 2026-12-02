@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
 import {
   TS3Client,
   type TS3ClientOptions,
@@ -9,7 +10,7 @@ import {
   type TS3VoiceSendFailure,
 } from "../ts-protocol/client.js";
 import { OpenProtocolManager } from "../ts-protocol/open-protocol.js";
-import { AudioPlayer } from "../audio/player.js";
+import { AudioPlayer, type PlaybackClockState } from "../audio/player.js";
 import { blocksProviderForAdvance, resolveUrlWithRetry } from "./url-retry.js";
 import { RISK_CONTROL_CODE, RiskControlError, toPlayFailure } from "../music/provider.js";
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
@@ -170,6 +171,14 @@ export interface BotStatus {
   effectiveDuration?: number;
 }
 
+export type BotPlaybackSnapshot =
+  | { state: "idle" | "offline"; positionMs: 0; track: null }
+  | {
+    state: Exclude<PlaybackClockState, "idle">;
+    positionMs: number;
+    track: { playId: string; song: QueuedSong; durationMs?: number };
+  };
+
 async function sendTextReply(
   tsClient: Pick<TS3Client, "sendTextMessage">,
   msg: TS3TextMessage,
@@ -242,7 +251,7 @@ export class BotInstance extends EventEmitter {
   /** 当前曲实际播放时长（试听片段秒数或完整 duration）；resolveAndPlay 赋值。 */
   private effectiveDuration: number | undefined;
   /** Format metadata belongs to the selected queue entry and its current URL. */
-  private currentStream?: { song: QueuedSong; url: string; quality?: string; isTrial: boolean };
+  private currentStream?: { playId: string; song: QueuedSong; url: string; quality?: string; isTrial: boolean };
   /** Resume attempts for the current song's stream (#161); see resumeInterruptedStream. */
   private streamRecovery: {
     song: QueuedSong;
@@ -1416,6 +1425,7 @@ export class BotInstance extends EventEmitter {
           this.player.resume();
         }
         this.currentSourceIsSpotify = true;
+        this.player.resetExternalPlaybackClock(0);
         // Spotify has no preview clip or URL stall watchdog.
         this.effectiveDuration = song.duration;
       } else {
@@ -1430,7 +1440,9 @@ export class BotInstance extends EventEmitter {
         this.player.play(result.url, 0, this.effectiveDuration);
       }
       song.url = result.url;
-      this.currentStream = { song, url: result.url, quality: selectedQuality, isTrial: result.trialDuration !== undefined };
+      this.currentStream = {
+        playId: randomUUID(), song, url: result.url, quality: selectedQuality, isTrial: result.trialDuration !== undefined,
+      };
     } catch (err) {
       if (isCancelled()) return false;
       this.logger.error({ err, songId: song.id }, "Failed to resolve URL");
@@ -2591,6 +2603,33 @@ export class BotInstance extends EventEmitter {
     return this.queue.list();
   }
 
+  getPlaybackSnapshot(): BotPlaybackSnapshot {
+    if (!this.connected) return { state: "offline", positionMs: 0, track: null };
+
+    const stream = this.currentStream;
+    const clock = this.player.getPlaybackClock();
+    const recovery = this.streamRecovery;
+    const recovering = stream && recovery?.song === stream.song && recovery.song === this.queue.current() &&
+      recovery.generation === this.lifecycleGeneration &&
+      recovery.session === this.player.getPlaybackSessionId() &&
+      (recovery.inFlight || recovery.pauseRequested);
+    const state = clock.state === "idle" && recovering
+      ? recovery.pauseRequested ? "paused" : "buffering"
+      : clock.state;
+    if (!stream || state === "idle") return { state: "idle", positionMs: 0, track: null };
+
+    const durationMs = Math.round((this.effectiveDuration ?? stream.song.duration) * 1000);
+    return {
+      state,
+      positionMs: clock.positionMs,
+      track: {
+        playId: stream.playId,
+        song: stream.song,
+        durationMs: Number.isSafeInteger(durationMs) && durationMs > 0 ? durationMs : undefined,
+      },
+    };
+  }
+
   getPlayer(): AudioPlayer {
     return this.player;
   }
@@ -2611,11 +2650,14 @@ export class BotInstance extends EventEmitter {
     if (this.queue.current()?.platform === "spotify") {
       // The web route + AudioPlayer.seek are seconds-based, but
       // SpotifyController.seek expects milliseconds — convert here.
-      this.spotifyController.seek(seconds * 1000).catch((err) =>
-        this.logger.warn({ err }, "Spotify seek failed"));
+      const stream = this.currentStream;
+      this.spotifyController.seek(seconds * 1000).then((positionMs) => {
+        if (positionMs === undefined || !this.connected || !stream || this.currentStream !== stream) return;
+        if (this.player.resetExternalPlaybackClock(positionMs, true)) this.emit("playbackPositionChange");
+      }).catch((err) => this.logger.warn({ err }, "Spotify seek failed"));
       return;
     }
-    this.player.seek(seconds);
+    if (this.player.seek(seconds)) this.emit("playbackPositionChange");
   }
 
   getQueueManager(): PlayQueue {

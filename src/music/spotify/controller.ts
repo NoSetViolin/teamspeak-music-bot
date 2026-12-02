@@ -364,7 +364,7 @@ export class SpotifyController extends EventEmitter {
     if (this.backend) await this.backend.resume();
   }
 
-  async seek(ms: number): Promise<void> {
+  async seek(ms: number): Promise<number | undefined> {
     // R4-1: round to an integer ms ONCE here so BOTH backends receive a valid
     // integer position. The web progress bar computes seekTime = ratio *
     // duration (fractional seconds), so seek(seconds * 1000) is a NON-integer ms
@@ -373,7 +373,10 @@ export class SpotifyController extends EventEmitter {
     // 400 → the error is swallowed → the track never seeks. The Spotify Web API
     // (Rust path) likewise expects an integer position_ms. Clamp negatives to 0.
     const position = Math.max(0, Math.round(ms));
-    if (this.backend) await this.backend.seek(position);
+    const backend = this.backend;
+    if (!backend) return undefined;
+    await backend.seek(position);
+    return this.backend === backend ? position : undefined;
   }
 
   getPcmStream(): Readable {

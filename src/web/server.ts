@@ -25,6 +25,7 @@ import { createMusicAccountsRouter } from "./api/music-accounts.js";
 import { createSavedQueuesRouter } from "./api/saved-queues.js";
 import { createSpotifyRouter } from "./api/spotify.js";
 import { createApiKeysRouter } from "./api/api-keys.js";
+import { createMineRadioRouter } from "./api/mineradio.js";
 import type { SpotifyOAuth } from "../music/spotify/spotify-oauth.js";
 import type { SpotifyProvider } from "../music/spotify/provider.js";
 import type { JellyfinProvider } from "../music/jellyfin.js";
@@ -142,6 +143,9 @@ export function createWebServer(options: WebServerOptions): WebServer {
   app.use("/api", requireAuth);
 
   // ─── Protected routes ───────────────────────────────────────────────────
+  const mineRadio = createMineRadioRouter(options.botManager, apiKeys, permissions, logger);
+  app.use("/api/integrations/mineradio/v1/bots", mineRadio.router);
+
   // The bot router is mounted BEFORE setupWebSocket runs, but its /settings
   // handler needs to trigger a guest-policy refresh on the (later-created) WS
   // controller. Bridge the two with a mutable indirection that starts as a
@@ -358,6 +362,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
         cleanupTimer = null;
       }
       controller.cleanup();
+      mineRadio.close();
       wss.close();
       server.close();
     },

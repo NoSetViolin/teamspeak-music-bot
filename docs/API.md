@@ -240,6 +240,12 @@ ProfileConfig:`{ avatarEnabled, descriptionEnabled, nicknameEnabled, awayStatusE
 
 ---
 
+## MineRadio 歌词联动
+
+`GET /api/integrations/mineradio/v1/bots/:botId/events` 提供单台机器人的只读播放事件流。需要现有 API Key 和目标机器人的访问权限。协议、局域网部署与客户端接入见 [MineRadio 歌词联动接入指南](MINERADIO_INTEGRATION.md)。
+
+---
+
 ## 音乐数据 /api/music
 
 除特别标注外均为「已认证」;`platform` 为可选 query 参数。

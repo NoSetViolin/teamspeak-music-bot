@@ -186,8 +186,10 @@ export interface PlayerEvents {
 }
 
 export type PlayerState = "idle" | "playing" | "paused";
+export type PlaybackClockState = PlayerState | "buffering";
 
 const FRAME_DURATION_MS = 20;
+const PLAYBACK_BUFFERING_THRESHOLD_MS = 250;
 
 export class AudioPlayer extends EventEmitter {
   private ffmpeg: ChildProcess | null = null;
@@ -222,6 +224,9 @@ export class AudioPlayer extends EventEmitter {
   private currentUrl = "";
   private seekOffset = 0;
   private framesPlayed = 0;
+  private mediaOffsetMs = 0;
+  private mediaFramesPlayed = 0;
+  private lastMediaFrameAt: number | null = null;
   private sessionId = 0;
   private static readonly BUFFER_HIGH_WATER = 640 * 1024;
   private static readonly BUFFER_LOW_WATER = 256 * 1024;
@@ -271,6 +276,7 @@ export class AudioPlayer extends EventEmitter {
     const currentSessionId = this.sessionId; 
     this.currentUrl = url;
     this.seekOffset = seekSeconds;
+    this.mediaOffsetMs = Math.round(seekSeconds * 1000);
     this.framesPlayed = 0;
     this.healthyFrames = 0;
     this.ffmpegPaused = false;
@@ -658,6 +664,9 @@ export class AudioPlayer extends EventEmitter {
     this.currentUrl = "";
     this.seekOffset = 0;
     this.framesPlayed = 0;
+    this.mediaOffsetMs = 0;
+    this.mediaFramesPlayed = 0;
+    this.lastMediaFrameAt = null;
     this.healthyFrames = 0;
     this.pauseFrames = 0;
     this.resumeSilenceFrames = 0;
@@ -850,6 +859,8 @@ export class AudioPlayer extends EventEmitter {
     try {
       const adjusted = this.mixCue(this.applyVolume(pcmFrame));
       const opusFrame = this.encoder.encode(adjusted);
+      this.mediaFramesPlayed++;
+      this.lastMediaFrameAt = performance.now();
       this.emit("frame", opusFrame);
       this.framesPlayed++;
       this.healthyFrames++;
@@ -989,16 +1000,44 @@ export class AudioPlayer extends EventEmitter {
   // only APPROXIMATE — the authoritative position is the controller's live
   // status.track.position. This approximation is acceptable for Spotify.
   getElapsed(): number { return this.seekOffset + (this.framesPlayed * FRAME_DURATION_MS) / 1000; }
-  seek(seconds: number): void {
+  getPlaybackClock(): { state: PlaybackClockState; positionMs: number } {
+    const buffering = this.state === "playing" && (
+      this.lastMediaFrameAt === null ||
+      performance.now() - this.lastMediaFrameAt >= PLAYBACK_BUFFERING_THRESHOLD_MS
+    );
+    return {
+      state: this.stopAfterPauseTail ? "idle" : buffering ? "buffering" : this.state,
+      positionMs: Math.min(Number.MAX_SAFE_INTEGER, this.mediaOffsetMs + this.mediaFramesPlayed * FRAME_DURATION_MS),
+    };
+  }
+
+  resetExternalPlaybackClock(positionMs: number, discardBufferedAudio = false): boolean {
+    if (!this.externalMode) return false;
+    this.mediaOffsetMs = positionMs;
+    this.mediaFramesPlayed = 0;
+    this.lastMediaFrameAt = null;
+    if (discardBufferedAudio) {
+      this.pcmBuffer = Buffer.alloc(0);
+      if (this.ffmpegPaused && this.externalStream) {
+        this.ffmpegPaused = false;
+        this.externalStream.resume();
+      }
+    }
+    return true;
+  }
+
+  seek(seconds: number): boolean {
     // External (Spotify sidecar) mode: local seek is a no-op. Respawning ffmpeg
     // on the spotify: sentinel would collide with the continuous PCM source;
     // transport is delegated to the SpotifyController by the caller (Task 7).
-    if (this.externalMode) return;
+    if (this.externalMode) return false;
     if (this.currentUrl && Number.isFinite(seconds) && seconds >= 0) {
       const paused = this.state === "paused";
       this.play(this.currentUrl, seconds, this.currentSongDuration);
       if (paused && this.state === "playing") this.pause();
+      return true;
     }
+    return false;
   }
   pause(): void {
     if (this.state === "playing") {

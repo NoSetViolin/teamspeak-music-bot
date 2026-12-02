@@ -658,6 +658,37 @@ const wait = (ms: number): Promise<void> => new Promise<void>((r) => setTimeout(
 const FRAME_BYTES = 3840; // PCM_FRAME_BYTES: 960 samples * 2ch * 2 bytes @48k s16le
 
 describe("AudioPlayer external-PCM mode (playPcmStream)", () => {
+  it("maintains a per-track clock that excludes underrun silence and rebases a seek", async () => {
+    vi.useFakeTimers();
+    const player = new AudioPlayer(silentLogger);
+    try {
+      const stream = openPcmReadable();
+      player.playPcmStream(stream);
+      expect(player.getPlaybackClock()).toEqual({ state: "buffering", positionMs: 0 });
+
+      stream.push(Buffer.alloc(FRAME_BYTES * 2));
+      await vi.advanceTimersByTimeAsync(80);
+      expect(player.getPlaybackClock()).toEqual({ state: "playing", positionMs: 40 });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(player.getPlaybackClock()).toEqual({ state: "buffering", positionMs: 40 });
+      expect(player.getElapsed()).toBeGreaterThan(0.04);
+
+      expect(player.resetExternalPlaybackClock(0)).toBe(true);
+      stream.push(Buffer.alloc(FRAME_BYTES * 5));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(player.getPlaybackClock()).toEqual({ state: "playing", positionMs: 20 });
+      expect(stream.listenerCount("data")).toBe(1);
+
+      player.pause();
+      expect(player.resetExternalPlaybackClock(24_500, true)).toBe(true);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(player.getPlaybackClock()).toEqual({ state: "paused", positionMs: 24_500 });
+    } finally {
+      player.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("emits Opus 'frame' events from the external PCM stream without spawning ffmpeg", async () => {
     const player = new AudioPlayer(silentLogger);
     const frames: Buffer[] = [];
