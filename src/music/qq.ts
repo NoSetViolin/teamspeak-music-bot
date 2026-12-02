@@ -298,7 +298,12 @@ export class QQMusicProvider implements MusicProvider {
 
     // Fallback: c.y.qq.com/soso/fcgi-bin/client_search_cp (song + album,
     // no playlist support). Kept as redundancy.
-    return this.searchViaClientSearchCp(query, limit, offset);
+    try {
+      return await this.searchViaClientSearchCp(query, limit, offset);
+    } catch {
+      // A failed upstream request is retryable, while a valid empty list is final.
+      return this.searchViaClientSearchCp(query, limit, offset);
+    }
   }
 
   /** Primary search via u.y.qq.com/cgi-bin/musicu.fcg.
@@ -346,6 +351,10 @@ export class QQMusicProvider implements MusicProvider {
       const res = await qqMusicuApi.get("/cgi-bin/musicu.fcg", {
         params: { format: "json", data: reqData },
       });
+
+      const code = readQqCode(res.data?.code);
+      const songCode = readQqCode(res.data?.req_0?.code);
+      if ((code !== undefined && code !== 0) || (songCode !== undefined && songCode !== 0)) return null;
 
       const songList: any[] =
         res.data?.req_0?.data?.body?.song?.list ?? [];
@@ -406,10 +415,11 @@ export class QQMusicProvider implements MusicProvider {
       qqSearchApi.get("/soso/fcgi-bin/client_search_cp", { params: albumParams }),
     ]);
 
-    const songList: any[] =
-      songRes.status === "fulfilled"
-        ? (songRes.value.data?.data?.song?.list ?? [])
-        : [];
+    if (songRes.status === "rejected") throw songRes.reason;
+    const code = readQqCode(songRes.value.data?.code);
+    if (code !== undefined && code !== 0) throw new Error(`QQ song search failed (${code})`);
+    const songList: any[] = songRes.value.data?.data?.song?.list;
+    if (!Array.isArray(songList)) throw new Error("QQ song search returned an invalid song list");
 
     const songs = mapQqSongs(songList);
 

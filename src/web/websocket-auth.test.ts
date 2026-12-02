@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import express from "express";
 import http from "node:http";
+import { EventEmitter } from "node:events";
 import { WebSocketServer, WebSocket as WSClient } from "ws";
 import { AddressInfo } from "node:net";
 import { createDatabase, type BotDatabase } from "../data/database.js";
@@ -83,12 +84,9 @@ describe("WebSocket guest bot scope", () => {
       botScope: new Set(["bot1"]),
       send: (m: string) => sent.push(JSON.parse(m)),
       on: () => {},
+      terminate: () => {},
     };
-    const fakeWss: any = {
-      on: (ev: string, cb: any) => {
-        if (ev === "connection") fakeWss._conn = cb;
-      },
-    };
+    const fakeWss = new EventEmitter();
     const makeBot = (id: string) => ({
       id,
       getStatus: () => ({ id }),
@@ -102,13 +100,13 @@ describe("WebSocket guest bot scope", () => {
       off: () => {},
       removeListener: () => {},
     };
-    const { cleanup } = setupWebSocket(fakeWss, botManager, {
+    const { cleanup } = setupWebSocket(fakeWss as unknown as WebSocketServer, botManager, {
       debug() {},
       error() {},
       info() {},
       warn() {},
     } as any);
-    fakeWss._conn(fakeWs);
+    fakeWss.emit("connection", fakeWs);
     const init = sent.find((m) => m.type === "init");
     expect(init.bots.map((b: any) => b.id)).toEqual(["bot1"]);
     cleanup();
@@ -118,11 +116,7 @@ describe("WebSocket guest bot scope", () => {
 describe("WebSocket refreshGuestPolicy", () => {
   function makeHarness() {
     const clients: any[] = [];
-    const fakeWss: any = {
-      on: (ev: string, cb: any) => {
-        if (ev === "connection") fakeWss._conn = cb;
-      },
-    };
+    const fakeWss = new EventEmitter();
     const botManager: any = {
       getAllBots: () => [],
       on: () => {},
@@ -130,11 +124,11 @@ describe("WebSocket refreshGuestPolicy", () => {
       removeListener: () => {},
     };
     const logger = { debug() {}, error() {}, info() {}, warn() {} } as any;
-    const controller = setupWebSocket(fakeWss, botManager, logger);
+    const controller = setupWebSocket(fakeWss as unknown as WebSocketServer, botManager, logger);
     // Connect fake sockets via the connection handler so they land in `clients`.
     const connect = (ws: any) => {
       clients.push(ws);
-      fakeWss._conn(ws);
+      fakeWss.emit("connection", ws);
     };
     return { controller, connect };
   }
@@ -148,6 +142,7 @@ describe("WebSocket refreshGuestPolicy", () => {
       send: () => {},
       on: () => {},
       close: (code?: number, reason?: string) => closeCalls.push({ code, reason }),
+      terminate: () => {},
     };
     return { ws, closeCalls };
   }
@@ -164,6 +159,7 @@ describe("WebSocket refreshGuestPolicy", () => {
     expect(guest.closeCalls.length).toBe(1);
     expect(guest.closeCalls[0].code).toBe(1008);
     expect(member.closeCalls.length).toBe(0);
+    controller.cleanup();
   });
 
   it("narrowing the guest scope live re-scopes open guest sockets", () => {
@@ -177,5 +173,6 @@ describe("WebSocket refreshGuestPolicy", () => {
     expect(guest.ws.botScope instanceof Set).toBe(true);
     expect(guest.ws.botScope.has("bot2")).toBe(true);
     expect(guest.ws.botScope.has("bot1")).toBe(false);
+    controller.cleanup();
   });
 });

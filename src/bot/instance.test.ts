@@ -2020,7 +2020,7 @@ describe("voice transport commands", () => {
       getProviderFor: vi.fn((platform: string) => ({ platform, search, getSongDetail })),
       playSingleSong: vi.fn(async () => true),
       sendVoiceRequestMessage: vi.fn(),
-      logger: { warn: vi.fn() },
+      logger: { warn: vi.fn(), info: vi.fn() },
       emit: vi.fn(),
     });
     return { ctx, queue, search, getSongDetail, say: (text: string) => ctx.handleVoicePlayRequest(42, text) };
@@ -2042,6 +2042,56 @@ describe("voice transport commands", () => {
     expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(sunny, "listener", expect.any(Function));
   });
 
+  it("plays 告白气球 from a complete spoken request", async () => {
+    const song = { ...sunny, id: "balloon", name: "告白气球" };
+    const { ctx, search, say } = voiceContext([anotherSong, song]);
+    await say("我要听告白气球");
+    expect(search).toHaveBeenCalledExactlyOnceWith("告白气球", 5);
+    expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(song, "listener", expect.any(Function));
+  });
+
+  it("searches the complete title containing 的 before interpreting an artist", async () => {
+    const song = { ...sunny, id: "summer", name: "菊次郎的夏天", artist: "久石让" };
+    const misinterpreted = { ...sunny, id: "wrong-summer", name: "夏天", artist: "菊次郎" };
+    const { ctx, search, say } = voiceContext([misinterpreted, song]);
+    await say("我要听菊次郎的夏天");
+    expect(search).toHaveBeenCalledExactlyOnceWith("菊次郎的夏天", 5);
+    expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(song, "listener", expect.any(Function));
+  });
+
+  it("matches a complete title in the provider's parenthesized alternate title", async () => {
+    const song = { ...sunny, id: "summer", name: "Summer (菊次郎的夏天) (PIANO VER.)", artist: "久石让" };
+    const { ctx, search, say } = voiceContext([song]);
+    await say("我要听菊次郎的夏天");
+    expect(search).toHaveBeenCalledExactlyOnceWith("菊次郎的夏天", 5);
+    expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(song, "listener", expect.any(Function));
+  });
+
+  it("ignores punctuation differences in spoken song titles", async () => {
+    const song = { ...sunny, id: "balloon", name: "《告白气球》" };
+    const { ctx, say } = voiceContext([song]);
+    await say("我要听告白气球");
+    expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(song, "listener", expect.any(Function));
+  });
+
+  it("falls back to an artist and title search when the full phrase has no match", async () => {
+    const { ctx, search, say } = voiceContext([sunny]);
+    search.mockResolvedValueOnce({ songs: [] });
+    await say("我要听周杰伦的晴天");
+    expect(search.mock.calls).toEqual([["周杰伦的晴天", 5], ["晴天 周杰伦", 5]]);
+    expect(ctx.playSingleSong).toHaveBeenCalledExactlyOnceWith(sunny, "listener", expect.any(Function));
+  });
+
+  it("reports the complete ambiguous title and logs the rejected search candidates", async () => {
+    const { ctx, say } = voiceContext([sunny]);
+    await say("我要听菊次郎的夏天");
+    expect(ctx.playSingleSong).not.toHaveBeenCalled();
+    expect(ctx.sendVoiceRequestMessage).toHaveBeenCalledWith(expect.stringContaining("菊次郎的夏天"));
+    expect(ctx.logger.info).toHaveBeenCalledWith(expect.objectContaining({
+      platform: "netease", query: "菊次郎的夏天", candidates: [{ title: "晴天", artist: "周杰伦" }],
+    }), "Voice song search found no matching track");
+  });
+
   it.each([
     ["把晴天加到队尾", ["other-song", "queued", "sunny"]],
     ["下一首放晴天", ["other-song", "sunny", "queued"]],
@@ -2057,7 +2107,7 @@ describe("voice transport commands", () => {
   it("keeps an unmatched request from picking a similarly named track", async () => {
     const { ctx, queue, search, say } = voiceContext([{ ...sunny, name: "晴天 (合唱版)" }]);
     await say("播放周杰伦的晴天");
-    expect(search).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(2);
     expect(ctx.playSingleSong).not.toHaveBeenCalled();
     expect(queue.current()).toEqual(anotherSong);
     expect(ctx.sendVoiceRequestMessage).toHaveBeenCalledWith(expect.stringContaining("没有找到匹配"));

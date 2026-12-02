@@ -1691,20 +1691,39 @@ export class BotInstance extends EventEmitter {
       const song = await provider.getSongDetail(ref.id);
       return song ? { song: { ...song, platform: provider.platform } } : { error: "这个音源里没有找到该歌曲。" };
     }
-    const search = await provider.search(artist ? `${query} ${artist}` : query, 5);
-    const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+    const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, "");
     const titleKey = normalize(query);
     const artistKey = artist ? normalize(artist) : undefined;
     const literalKey = literalTitle ? normalize(literalTitle) : undefined;
-    const match = search.songs.slice(0, 5).find(song => {
-      const songKey = normalize(song.name);
-      const artistMatches = !artistKey || normalize(song.artist) === artistKey ||
-        song.artist.split(" / ").some(name => normalize(name) === artistKey);
-      return (songKey === titleKey && artistMatches) || songKey === literalKey;
-    });
-    if (!match) return { error: `没有找到匹配“${query}”的歌曲，可以再说一次歌名和歌手。` };
-    const song = provider.platform === "bilibili" ? await provider.getSongDetail(match.id) ?? match : match;
-    return { song: { ...song, platform: provider.platform } };
+    const artistQuery = artist ? `${query} ${artist}` : query;
+    // A bare 的 can belong to the title. Search that complete phrase before
+    // falling back to the possible artist/title interpretation.
+    const queries = literalTitle ? [literalTitle, artistQuery] : [artistQuery];
+    for (const searchQuery of queries) {
+      const search = await provider.search(searchQuery, 5);
+      const candidates = search.songs.slice(0, 5).map(song => ({
+        song,
+        titles: [song.name, ...Array.from(
+          song.name.normalize("NFKC").matchAll(/\(([^()]*)\)/gu), match => match[1],
+        )].map(normalize),
+      }));
+      const literalMatch = literalKey ? candidates.find(({ titles }) => titles.includes(literalKey)) : undefined;
+      const match = literalMatch ?? candidates.find(({ song, titles }) => {
+        const artistMatches = !artistKey || normalize(song.artist) === artistKey ||
+          song.artist.split(" / ").some(name => normalize(name) === artistKey);
+        return titles.includes(titleKey) && artistMatches;
+      });
+      if (match) {
+        const song = provider.platform === "bilibili"
+          ? await provider.getSongDetail(match.song.id) ?? match.song : match.song;
+        return { song: { ...song, platform: provider.platform } };
+      }
+      this.logger.info({
+        platform: provider.platform, query: searchQuery, requestedTitle: literalTitle ?? query, artist,
+        candidates: candidates.map(({ song }) => ({ title: song.name, artist: song.artist })),
+      }, "Voice song search found no matching track");
+    }
+    return { error: `没有找到匹配“${literalTitle ?? query}”的歌曲，可以再说一次歌名和歌手。` };
   }
 
   private async executeSongCommand(

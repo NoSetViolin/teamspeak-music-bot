@@ -271,6 +271,67 @@ describe("QQMusicProvider.search pagination", () => {
     expect(d.req_artist.param.page_num).toBe(1);
   });
 
+  it("falls back when the song sub-request fails even if singers were returned", async () => {
+    mockGet.mockImplementation(async (url: string, config: any) => {
+      if (url === "/cgi-bin/musicu.fcg") return { data: {
+        code: 0,
+        req_0: { code: 2001, data: { body: { song: { list: [] } } } },
+        req_artist: { code: 0, data: { body: { singer: { list: [{ singerMID: "artist", singerName: "周杰伦" }] } } } },
+      } };
+      return { data: { code: 0, data: config.params.type === 0
+        ? { song: { list: [{ songmid: "balloon", songname: "告白气球", singer: [{ name: "周杰伦" }] }] } }
+        : { album: { list: [] } } } };
+    });
+    const result = await new QQMusicProvider("http://x").search("告白气球", 5);
+    expect(result.songs).toMatchObject([{ id: "balloon", name: "告白气球", artist: "周杰伦" }]);
+  });
+
+  it.each(["network", "logical", "malformed"])("retries one %s fallback failure instead of reporting no songs", async (failure) => {
+    let songCalls = 0;
+    mockGet.mockImplementation(async (url: string, config: any) => {
+      if (url === "/cgi-bin/musicu.fcg") return { data: { req_0: { code: 2001 } } };
+      if (config.params.type !== 0) return { data: { data: { album: { list: [] } } } };
+      if (++songCalls === 1) {
+        if (failure === "network") throw new Error("connection reset");
+        return { data: failure === "logical" ? { code: 2001 } : "invalid response" };
+      }
+      return { data: { code: 0, data: { song: { list: [{ songmid: "balloon", songname: "告白气球" }] } } } };
+    });
+    const result = await new QQMusicProvider("http://x").search("告白气球", 5);
+    expect(result.songs).toMatchObject([{ id: "balloon", name: "告白气球" }]);
+    expect(songCalls).toBe(2);
+  });
+
+  it("propagates a persistent song-search failure after one retry", async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === "/cgi-bin/musicu.fcg") return { data: { req_0: { code: 2001 } } };
+      throw new Error("search unavailable");
+    });
+    await expect(new QQMusicProvider("http://x").search("告白气球", 5)).rejects.toThrow("search unavailable");
+    expect(mockGet).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps a successful empty search distinct from an upstream failure", async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === "/cgi-bin/musicu.fcg") return { data: { req_0: { code: 2001 } } };
+      return { data: { code: 0, data: { song: { list: [] }, album: { list: [] } } } };
+    });
+    const result = await new QQMusicProvider("http://x").search("unknown", 5);
+    expect(result.songs).toEqual([]);
+    expect(mockGet).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns successful song results when only the album request fails", async () => {
+    mockGet.mockImplementation(async (url: string, config: any) => {
+      if (url === "/cgi-bin/musicu.fcg") return { data: { req_0: { code: 2001 } } };
+      if (config.params.type !== 0) throw new Error("album search unavailable");
+      return { data: { code: 0, data: { song: { list: [{ songmid: "balloon", songname: "告白气球" }] } } } };
+    });
+    const result = await new QQMusicProvider("http://x").search("告白气球", 5);
+    expect(result.songs).toMatchObject([{ id: "balloon", name: "告白气球" }]);
+    expect(mockGet).toHaveBeenCalledTimes(3);
+  });
+
   it("returns singers even when the song list is empty (no client_search_cp fallback)", async () => {
     mockGet.mockImplementation(async (url: string) => {
       if (url === "/cgi-bin/musicu.fcg") {

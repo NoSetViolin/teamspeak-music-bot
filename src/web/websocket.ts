@@ -3,6 +3,9 @@ import type { BotManager } from "../bot/manager.js";
 import type { BotInstance } from "../bot/instance.js";
 import type { Logger } from "../logger.js";
 
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
 export interface WebSocketController {
   cleanup: () => void;
   /**
@@ -18,7 +21,33 @@ export function setupWebSocket(
   botManager: BotManager,
   logger: Logger
 ): WebSocketController {
-  const clients = new Set<WebSocket>();
+  // The value records whether the client has answered the last heartbeat.
+  const clients = new Map<WebSocket, boolean>();
+
+  function terminateClient(client: WebSocket): void {
+    if (!clients.delete(client)) return;
+    client.terminate();
+  }
+
+  function send(client: WebSocket, message: string): void {
+    if (client.readyState !== WebSocket.OPEN) return;
+    // Permit a single large snapshot on a drained connection, but never keep
+    // appending snapshots once the existing backlog exceeds the limit.
+    if (client.bufferedAmount > MAX_BUFFERED_BYTES) {
+      terminateClient(client);
+      return;
+    }
+    try {
+      client.send(message, (err) => {
+        if (!err) return;
+        logger.error({ err }, "WebSocket send failed");
+        terminateClient(client);
+      });
+    } catch (err) {
+      logger.error({ err }, "WebSocket send failed");
+      terminateClient(client);
+    }
+  }
 
   /**
    * Whether a given bot is visible to a WebSocket client. Member/admin clients
@@ -39,15 +68,9 @@ export function setupWebSocket(
     disconnected: () => void;
   }>();
 
-  wss.on("connection", (ws) => {
-    clients.add(ws);
+  function onConnection(ws: WebSocket): void {
+    clients.set(ws, true);
     logger.debug("WebSocket client connected");
-
-    const bots = botManager
-      .getAllBots()
-      .filter((b) => visibleToClient(ws, b.id))
-      .map((b) => b.getStatus());
-    ws.send(JSON.stringify({ type: "init", bots }));
 
     ws.on("close", () => {
       clients.delete(ws);
@@ -56,20 +79,26 @@ export function setupWebSocket(
 
     ws.on("error", (err) => {
       logger.error({ err }, "WebSocket error");
-      clients.delete(ws);
+      terminateClient(ws);
     });
-  });
+
+    ws.on("pong", () => {
+      if (clients.has(ws)) clients.set(ws, true);
+    });
+
+    const bots = botManager
+      .getAllBots()
+      .filter((b) => visibleToClient(ws, b.id))
+      .map((b) => b.getStatus());
+    send(ws, JSON.stringify({ type: "init", bots }));
+  }
+  wss.on("connection", onConnection);
 
   const broadcast = (data: object, botId?: string) => {
     const message = JSON.stringify(data);
-    for (const client of clients) {
-      if (client.readyState !== WebSocket.OPEN) continue;
+    for (const client of clients.keys()) {
       if (botId !== undefined && !visibleToClient(client, botId)) continue;
-      try {
-        client.send(message);
-      } catch {
-        clients.delete(client);
-      }
+      send(client, message);
     }
   };
 
@@ -160,8 +189,30 @@ export function setupWebSocket(
   }, 5000);
   ensureAllBotsAttached();
 
+  const heartbeatTimer = setInterval(() => {
+    for (const [client, alive] of clients) {
+      if (!alive || client.readyState !== WebSocket.OPEN || client.bufferedAmount > MAX_BUFFERED_BYTES) {
+        terminateClient(client);
+        continue;
+      }
+      clients.set(client, false);
+      try {
+        client.ping(undefined, false, (err) => {
+          if (err) terminateClient(client);
+        });
+      } catch {
+        terminateClient(client);
+      }
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref();
+
   const cleanup = () => {
     clearInterval(intervalId);
+    clearInterval(heartbeatTimer);
+    wss.removeListener("connection", onConnection);
+    wss.removeListener("close", cleanup);
+    for (const client of clients.keys()) terminateClient(client);
     botManager.removeListener("botInstance", onBotInstance);
     botManager.removeListener("botInstanceRemoved", onBotInstanceRemoved);
     // Clean up all attached listeners (detach from stored bot refs, not live map)
@@ -169,12 +220,13 @@ export function setupWebSocket(
       detachBotListener(id);
     }
   };
+  wss.once("close", cleanup);
 
   // When the admin changes guestMode (disable / narrow scope), already-open guest
   // sockets must stop streaming immediately — their isGuest/botScope were stamped
   // once at upgrade and would otherwise keep receiving bot state.
   const refreshGuestPolicy = (cfg: { enabled: boolean; bots: "all" | string[] }) => {
-    for (const ws of clients) {
+    for (const ws of clients.keys()) {
       const w = ws as unknown as { isGuest?: boolean; botScope?: "all" | Set<string> };
       if (!w.isGuest) continue;
       if (!cfg.enabled) {
